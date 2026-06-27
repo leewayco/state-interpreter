@@ -1,0 +1,164 @@
+# KORVEX HR-7 Machine Definition — Layer 1 (RFC-002)
+# Single source of truth for the fictional turbocompressor simulator.
+
+machine:
+  name: KORVEX HR-7
+  designation: C-HR7
+  manufacturer: Vantyr Rotodynamics
+  controller: Regdyne 4.x
+  working_medium: Medium V-7
+
+subsystems:
+  - plant_loop
+  - drive
+  - aerodynamics
+  - rotor_mechanics
+  - lubrication
+  - cooling
+  - hydraulics
+  - seals
+  - regdyne_controller
+
+# Nominal steady-state values (Case A reference, nominal operation)
+nominals:
+  shaft_speed_rpm: 11400
+  drive_current_a: 235
+  suction_pressure_kpa: 146
+  discharge_pressure_kpa: 620
+  discharge_setpoint_kpa: 620
+  interstage_pressure_kpa: 310
+  suction_temperature_c: 38
+  discharge_temperature_c: 121
+  radial_vibration_mm_s: 2.4
+  axial_position_um: 12
+  lube_pressure_bar: 2.4
+  lube_temperature_c: 51
+  bearing_temperature_c: 84
+  coolant_flow_lmin: 119
+  coolant_supply_temp_c: 22
+  igv_position_pct: 58
+  recycle_valve_pct: 0
+  seal_differential_kpa: 34
+  pressure_ratio: 4.3
+  stage_split: 0.5
+
+limits:
+  speed_min_rpm: 6800
+  speed_max_rpm: 12600
+  speed_continuous_rpm: 11400
+  current_max_a: 310
+  igv_min_pct: 0
+  igv_max_pct: 100
+  axial_position_limit_um: 50
+  surge_margin_critical: 0.15
+
+# Simulation timing
+simulation:
+  tick_seconds: 1.0
+  seconds_per_hour: 3600
+
+# Thermal time constants (seconds) — slow channels per manual
+thermal:
+  oil_tau_s: 900
+  bearing_tau_s: 600
+  discharge_tau_s: 1200
+  interstage_tau_s: 800
+  coolant_return_tau_s: 400
+
+# Actuator dynamics
+actuators:
+  igv_lag_nominal_s: 2.0
+  rv_lag_s: 3.0
+  speed_tau_s: 5.0
+  drive_current_tau_s: 2.0
+
+# Degradation rates (per simulated hour at continuous duty)
+degradation:
+  fouling_uniform_per_hour: 0.00008
+  fouling_imbalance_ratio: 0.35
+  oil_quality_loss_per_hour: 0.00012
+  filter_loading_per_hour: 0.00005
+  bearing_wear_per_hour: 0.00002
+  thrust_wear_per_hour: 0.00001
+  seal_leak_rate_per_hour: 0.00003
+  pump_wear_per_hour: 0.00001
+
+# Cascade coupling strengths (7.10)
+cascades:
+  fouling_to_bearing: 0.00001
+  seal_to_contamination: 0.5
+  contamination_to_oil_quality: 0.3
+  cooling_to_oil_aging: 0.0002
+  lube_to_surge_sensitivity: 0.2
+
+# Controller gains (Regdyne simplified)
+controller:
+  discharge_kp: 0.15
+  discharge_ki: 0.002
+  surge_rv_gain: 80.0
+  speed_trim_gain: 200.0
+  igv_base_pct: 48.0
+
+# Sensor noise (measurement layer)
+sensors:
+  noise:
+    N: 5.0
+    I: 1.5
+    P_s: 0.3
+    P_d: 0.5
+    P_is: 0.4
+    T_s: 0.2
+    T_d: 0.3
+    V_x: 0.05
+    V_y: 0.05
+    Z: 1.0
+    P_oil: 0.02
+    T_oil: 0.15
+    T_brg: 0.2
+    Q_c: 0.5
+    T_c: 0.1
+    IGV_cmd: 0.3
+    IGV_act: 0.3
+    RV: 0.5
+    P_seal: 0.5
+  latency_tau_s: 1.0
+
+# Aerodynamic model coefficients (qualitative)
+aerodynamics:
+  base_efficiency: 0.88
+  fouling_efficiency_penalty: 0.12
+  base_mass_flow: 1.0
+  igv_flow_gain: 0.008
+  speed_flow_exponent: 1.1
+  recycle_flow_penalty: 0.15
+  surge_threshold: 0.25
+  compression_heat_factor: 45.0
+
+# Mechanical model coefficients
+mechanics:
+  base_vib_sync: 1.2
+  base_vib_subsync: 0.3
+  base_vib_broadband: 0.4
+  imbalance_vib_gain: 2.5
+  bearing_subsync_gain: 3.0
+  surge_vib_gain: 1.5
+  misalignment_vib_gain: 2.0
+  axial_stage_gain: 40.0
+  axial_thrust_wear_gain: 30.0
+
+# Lubrication model
+lubrication:
+  base_oil_pressure_bar: 2.5
+  filter_pressure_drop_max: 0.4
+  pump_wear_pressure_drop: 0.3
+  oil_quality_pressure_factor: 0.2
+  bearing_heat_base_w: 100.0
+  bearing_wear_heat_gain: 200.0
+  oil_film_quality_factor: 0.15
+
+# Cooling model
+cooling:
+  nominal_flow_lmin: 120.0
+  efficiency_flow_factor: 0.25
+  ambient_supply_temp_c: 22.0
+  heat_rejection_base: 80.0
