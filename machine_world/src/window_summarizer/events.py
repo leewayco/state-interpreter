@@ -1,149 +1,108 @@
-"""Detect operational events and coordination patterns within a window."""
+"""Persistent event detection within a window."""
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
-from window_summarizer.types import ModeTransition
+from window_summarizer.timeutils import parse_ts
+
+IGV_DIVERGENCE_THRESHOLD_PCT = 5.0
+RV_ACTIVE_THRESHOLD_PCT = 5.0
 
 
-def _parse_ts(ts: str) -> datetime:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-
-
-def detect_mode_transitions(samples: list[dict[str, Any]]) -> list[ModeTransition]:
-    transitions: list[ModeTransition] = []
-    for i in range(1, len(samples)):
-        prev_mode = samples[i - 1]["mode"]
-        curr_mode = samples[i]["mode"]
-        if curr_mode != prev_mode:
-            transitions.append(
-                ModeTransition(
-                    from_mode=prev_mode,
-                    to_mode=curr_mode,
-                    at=samples[i]["timestamp"],
-                )
-            )
-    return transitions
-
-
-def detect_notable_events(samples: list[dict[str, Any]]) -> list[str]:
-    """Heuristic events aligned with manual Sections 4 and 6."""
-    events: list[str] = []
+def _duration_minutes(samples: list[dict[str, Any]]) -> float:
     if len(samples) < 2:
-        return events
-
-    for i in range(1, len(samples)):
-        prev = samples[i - 1]
-        curr = samples[i]
-        pt = prev["telemetry"]
-        ct = curr["telemetry"]
-        ts = curr["timestamp"]
-
-        if not prev.get("recycle_active") and curr.get("recycle_active"):
-            rv = ct.get("RV", 0)
-            events.append(
-                f"Recycle became active at {ts} (RV ≈ {rv:.0f} %); "
-                "expect warm suction if sustained."
-            )
-        elif prev.get("recycle_active") and not curr.get("recycle_active"):
-            events.append(f"Recycle deactivated at {ts}.")
-
-        igv_gap = abs(ct.get("IGV_cmd", 0) - ct.get("IGV_act", 0))
-        prev_gap = abs(pt.get("IGV_cmd", 0) - pt.get("IGV_act", 0))
-        if igv_gap > 5.0 and prev_gap <= 5.0:
-            events.append(
-                f"IGV command/actual divergence opened at {ts} "
-                f"(gap ≈ {igv_gap:.1f} %)."
-            )
-
-    return _dedupe(events)
+        return 0.0
+    start = parse_ts(samples[0]["timestamp"])
+    end = parse_ts(samples[-1]["timestamp"])
+    return max(0.0, (end - start).total_seconds() / 60.0)
 
 
-def detect_coordination_notes(samples: list[dict[str, Any]]) -> list[str]:
-    """
-    Multi-channel patterns from manual Section 5.
-    Uses window-level first/last values.
-    """
-    notes: list[str] = []
-    if len(samples) < 2:
-        return notes
-
-    first = samples[0]["telemetry"]
-    last = samples[-1]["telemetry"]
-
-    def delta(key: str) -> float:
-        return last.get(key, 0) - first.get(key, 0)
-
-    d_igv = delta("IGV_act")
-    d_i = delta("I")
-    d_td = delta("T_d")
-    d_toil = delta("T_oil")
-    d_tbrg = delta("T_brg")
-    d_v = (delta("V_x") + delta("V_y")) / 2.0
-    d_ps = delta("P_s")
-    d_pd = delta("P_d")
-
-    if d_igv > 3 and d_i > 5:
-        notes.append(
-            "IGV opening and current rose together — consistent with increasing load."
-        )
-    elif d_igv > 3 and abs(d_i) < 3:
-        notes.append(
-            "IGV opened but current did not follow — load story may be incomplete."
-        )
-
-    if d_tbrg > 3 and abs(d_toil) < 1.0:
-        notes.append(
-            "Bearing temperature rose while oil-supply temperature stayed flat — "
-            "heat may be generated locally at the bearing."
-        )
-    elif d_toil > 2 and d_tbrg > 2:
-        notes.append(
-            "Oil-supply and bearing temperatures rose together — upstream thermal "
-            "cause (cooling or oil condition) is plausible."
-        )
-
-    if d_td > 5 and abs(d_toil) < 1 and abs(d_tbrg) < 1 and abs(d_i) < 3:
-        notes.append(
-            "Discharge temperature moved without matching thermal or load channels — "
-            "single-channel change; instrument fault is a live hypothesis."
-        )
-
-    if d_v > 0.5 and abs(d_pd) < 5 and abs(d_i) < 5:
-        notes.append(
-            "Vibration increased with process channels relatively calm — "
-            "check balance, bearing, or coupling before process-side faults."
-        )
-
-    if abs(d_pd) < 3 and d_igv > 5:
-        notes.append(
-            "Discharge pressure held while IGV effort increased — "
-            "controller working harder to maintain setpoint."
-        )
-
-    if d_ps < -2 and d_igv > 3:
-        notes.append(
-            "Suction pressure fell and IGV opened — thinner suction vapor may "
-            "explain extra controller effort without mechanical fault."
-        )
-
-    recycle_frac = sum(1 for s in samples if s.get("recycle_active")) / len(samples)
-    if recycle_frac > 0.3 and delta("T_s") > 2:
-        notes.append(
-            "Sustained recycle with rising suction temperature — turndown or "
-            "anti-surge operation; distinguish from surge fault using oscillation."
-        )
-
-    return notes
+def _igv_gaps(samples: list[dict[str, Any]]) -> list[float]:
+    gaps = []
+    for s in samples:
+        t = s["telemetry"]
+        gaps.append(abs(t.get("IGV_cmd", 0) - t.get("IGV_act", 0)))
+    return gaps
 
 
-def _dedupe(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+def summarize_igv_divergence(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    gaps = _igv_gaps(samples)
+    if not gaps:
+        return {"active": False}
+
+    active_samples = [g for g in gaps if g > IGV_DIVERGENCE_THRESHOLD_PCT]
+    active = len(active_samples) > 0
+    if not active:
+        return {"active": False}
+
+    duration = _duration_minutes(samples)
+    active_fraction = len(active_samples) / len(gaps)
+    active_duration = duration * active_fraction
+
+    first_idx = next(i for i, g in enumerate(gaps) if g > IGV_DIVERGENCE_THRESHOLD_PCT)
+    reopened = False
+    in_gap = False
+    segments = 0
+    for g in gaps:
+        if g > IGV_DIVERGENCE_THRESHOLD_PCT:
+            if not in_gap:
+                segments += 1
+                in_gap = True
+        else:
+            in_gap = False
+    reopened = segments > 1
+
+    status = "persistent" if active_fraction >= 0.5 else "transient"
+
+    return {
+        "active": True,
+        "duration_minutes": round(active_duration, 2),
+        "active_fraction": round(active_fraction, 3),
+        "average_gap_pct": round(float(sum(active_samples) / len(active_samples)), 2),
+        "max_gap_pct": round(max(active_samples), 2),
+        "first_detected_at": samples[first_idx]["timestamp"],
+        "status": status,
+        "reopened": reopened,
+    }
+
+
+def summarize_recycle(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    if not samples:
+        return {"active": False}
+
+    active_count = sum(1 for s in samples if s.get("recycle_active"))
+    active_fraction = active_count / len(samples)
+    if active_fraction <= 0:
+        return {"active": False}
+
+    rv_values = [s["telemetry"].get("RV", 0) for s in samples if s.get("recycle_active")]
+    duration = _duration_minutes(samples)
+
+    first_idx = next(i for i, s in enumerate(samples) if s.get("recycle_active"))
+    segments = 0
+    in_recycle = False
+    for s in samples:
+        if s.get("recycle_active"):
+            if not in_recycle:
+                segments += 1
+                in_recycle = True
+        else:
+            in_recycle = False
+
+    return {
+        "active": True,
+        "duration_minutes": round(duration * active_fraction, 2),
+        "active_fraction": round(active_fraction, 3),
+        "average_rv_pct": round(float(sum(rv_values) / len(rv_values)), 2) if rv_values else 0.0,
+        "first_detected_at": samples[first_idx]["timestamp"],
+        "status": "persistent" if active_fraction >= 0.5 else "transient",
+        "reopened": segments > 1,
+    }
+
+
+def summarize_actuator_events(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "igv_divergence": summarize_igv_divergence(samples),
+        "recycle": summarize_recycle(samples),
+    }

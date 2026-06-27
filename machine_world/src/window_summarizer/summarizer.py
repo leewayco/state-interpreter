@@ -1,27 +1,20 @@
-"""Core window summarization engine."""
+"""Core window summarization engine — investigation-oriented output."""
 
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from typing import Any
 
-from window_summarizer.events import (
-    detect_coordination_notes,
-    detect_mode_transitions,
-    detect_notable_events,
-)
-from window_summarizer.metrics import summarize_channel
-from window_summarizer.types import OperationalSummary, WindowSummary
-
-
-def _parse_ts(ts: str) -> datetime:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-
-
-def _dominant_mode(samples: list[dict[str, Any]]) -> str:
-    counts = Counter(s["mode"] for s in samples)
-    return counts.most_common(1)[0][0]
+from window_summarizer.baseline import build_baselines_for_window
+from window_summarizer.behavior import build_channel_behavior
+from window_summarizer.channel_metadata import get_channel_metadata
+from window_summarizer.coordination import detect_coordination_notes
+from window_summarizer.events import summarize_actuator_events
+from window_summarizer.metrics import summarize_channel_facts
+from window_summarizer.multiscale import build_run_summary
+from window_summarizer.timeutils import parse_ts
+from window_summarizer.types import ModeTransition, OperationalSummary, WindowSummary
 
 
 def _split_windows(
@@ -30,6 +23,8 @@ def _split_windows(
     if not samples:
         return []
 
+    from datetime import timedelta
+
     sorted_samples = sorted(samples, key=lambda s: s["timestamp"])
     window_delta = timedelta(minutes=window_minutes)
     windows: list[list[dict[str, Any]]] = []
@@ -37,7 +32,7 @@ def _split_windows(
     window_start: datetime | None = None
 
     for sample in sorted_samples:
-        ts = _parse_ts(sample["timestamp"])
+        ts = parse_ts(sample["timestamp"])
         if window_start is None:
             window_start = ts
             current = [sample]
@@ -57,103 +52,143 @@ def _split_windows(
     return windows
 
 
-def summarize_window(samples: list[dict[str, Any]]) -> WindowSummary:
-    """Summarize one window of telemetry samples."""
-    start_ts = samples[0]["timestamp"]
-    end_ts = samples[-1]["timestamp"]
-    duration_min = (_parse_ts(end_ts) - _parse_ts(start_ts)).total_seconds() / 60.0
-    duration_hours = max(duration_min / 60.0, 1.0 / 3600.0)
+def _split_fixed_hours(
+    samples: list[dict[str, Any]], hours: float
+) -> list[list[dict[str, Any]]]:
+    return _split_windows(samples, window_minutes=hours * 60.0)
 
-    channel_names = sorted(samples[0]["telemetry"].keys())
-    channels = {}
+
+def _dominant_mode(samples: list[dict[str, Any]]) -> str:
+    counts = Counter(s["mode"] for s in samples)
+    return counts.most_common(1)[0][0]
+
+
+def _detect_mode_transitions(samples: list[dict[str, Any]]) -> list[ModeTransition]:
+    transitions: list[ModeTransition] = []
+    for i in range(1, len(samples)):
+        if samples[i]["mode"] != samples[i - 1]["mode"]:
+            transitions.append(
+                ModeTransition(
+                    from_mode=samples[i - 1]["mode"],
+                    to_mode=samples[i]["mode"],
+                    at=samples[i]["timestamp"],
+                )
+            )
+    return transitions
+
+
+def _window_duration_hours(samples: list[dict[str, Any]]) -> float:
+    if len(samples) < 2:
+        return 1.0 / 3600.0
+    start = parse_ts(samples[0]["timestamp"])
+    end = parse_ts(samples[-1]["timestamp"])
+    return max((end - start).total_seconds() / 3600.0, 1.0 / 3600.0)
+
+
+def summarize_window(
+    window_samples: list[dict[str, Any]],
+    all_samples: list[dict[str, Any]],
+    baseline_hours: tuple[float, ...] = (6.0, 24.0),
+) -> WindowSummary:
+    start_ts = window_samples[0]["timestamp"]
+    end_ts = window_samples[-1]["timestamp"]
+    duration_min = (parse_ts(end_ts) - parse_ts(start_ts)).total_seconds() / 60.0
+    duration_hours = _window_duration_hours(window_samples)
+
+    channel_names = sorted(window_samples[0]["telemetry"].keys())
+    facts_channels: dict[str, Any] = {}
+    derived_channels: dict[str, Any] = {}
+
+    window_baselines = build_baselines_for_window(
+        all_samples, window_samples, channel_names, baseline_hours
+    )
+
     for name in channel_names:
-        values = [s["telemetry"][name] for s in samples if name in s["telemetry"]]
-        if values:
-            channels[name] = summarize_channel(name, values, duration_hours)
+        values = [s["telemetry"][name] for s in window_samples if name in s["telemetry"]]
+        if not values:
+            continue
+        facts_channels[name] = summarize_channel_facts(name, values)
 
-    recycle_count = sum(1 for s in samples if s.get("recycle_active"))
+        ch_baselines = {
+            horizon: window_baselines[horizon][name]
+            for horizon in window_baselines
+            if name in window_baselines.get(horizon, {})
+        }
+        derived_channels[name] = build_channel_behavior(values, duration_hours, ch_baselines or None)
+
+    recycle_count = sum(1 for s in window_samples if s.get("recycle_active"))
+    events = summarize_actuator_events(window_samples)
+    coordination = detect_coordination_notes(window_samples)
 
     return WindowSummary(
         window_start=start_ts,
         window_end=end_ts,
         duration_minutes=round(duration_min, 2),
-        sample_count=len(samples),
-        dominant_mode=_dominant_mode(samples),
-        recycle_active_fraction=recycle_count / len(samples),
-        mode_transitions=detect_mode_transitions(samples),
-        channels=channels,
-        notable_events=detect_notable_events(samples),
-        coordination_notes=detect_coordination_notes(samples),
+        sample_count=len(window_samples),
+        dominant_mode=_dominant_mode(window_samples),
+        recycle_active_fraction=recycle_count / len(window_samples),
+        mode_transitions=_detect_mode_transitions(window_samples),
+        facts={"channels": facts_channels},
+        derived_features={
+            "channels": derived_channels,
+            "events": events,
+            "coordination_notes": coordination,
+        },
     )
 
 
-def _cross_window_notes(windows: list[WindowSummary]) -> list[str]:
-    """Trends spanning multiple windows."""
-    notes: list[str] = []
-    if len(windows) < 2:
-        return notes
-
-    pairs = [
-        ("IGV_act", "IGV opening effort"),
-        ("I", "drive current"),
-        ("V_x", "radial vibration (X)"),
-        ("T_d", "discharge temperature"),
-        ("T_brg", "bearing metal temperature"),
-    ]
-
-    for key, label in pairs:
-        first_w = windows[0].channels.get(key)
-        last_w = windows[-1].channels.get(key)
-        if not first_w or not last_w:
-            continue
-        delta = last_w.mean - first_w.mean
-        if key == "IGV_act" and delta > 4:
-            notes.append(
-                f"Over the interval, {label} mean rose ≈ {delta:.1f} — "
-                "efficiency loss or higher demand may be developing."
-            )
-        elif key == "V_x" and delta > 0.4:
-            notes.append(
-                f"Over the interval, {label} mean rose ≈ {delta:.1f} — "
-                "worth tracking trend; fouling or balance effects possible."
-            )
-        elif key == "T_brg" and delta > 4:
-            notes.append(
-                f"Over the interval, {label} mean rose ≈ {delta:.1f} °C."
-            )
-
-    mode_sequence = [w.dominant_mode for w in windows]
-    if len(set(mode_sequence)) > 1:
-        notes.append(
-            f"Operating mode varied across windows: {' → '.join(mode_sequence)}."
-        )
-
-    return notes
+def _run_metadata(
+    samples: list[dict[str, Any]],
+    window_minutes: float,
+    source_metadata: dict[str, Any] | None,
+) -> dict[str, Any]:
+    start = parse_ts(samples[0]["timestamp"])
+    end = parse_ts(samples[-1]["timestamp"])
+    duration_h = (end - start).total_seconds() / 3600.0
+    meta: dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "total_duration_hours": round(duration_h, 3),
+        "window_minutes": window_minutes,
+        "sample_count": len(samples),
+        "first_timestamp": samples[0]["timestamp"],
+        "last_timestamp": samples[-1]["timestamp"],
+    }
+    if source_metadata:
+        for key in ("seed", "name", "fault_rate", "demand_volatility", "event_count"):
+            if key in source_metadata:
+                meta[key] = source_metadata[key]
+    return meta
 
 
 def summarize_samples(
     samples: list[dict[str, Any]],
     window_minutes: float = 15.0,
+    baseline_hours: tuple[float, ...] = (6.0, 24.0),
+    source_metadata: dict[str, Any] | None = None,
 ) -> OperationalSummary:
-    """
-    Transform raw telemetry samples into operational window summaries.
-
-    Parameters
-    ----------
-    samples:
-        List of sample dicts (from simulate output, without ground_truth).
-    window_minutes:
-        Duration of each summary window in simulated minutes.
-    """
+    """Transform raw telemetry into investigation-oriented summaries."""
     if not samples:
-        return OperationalSummary(window_minutes=window_minutes, window_count=0)
+        return OperationalSummary(
+            run_metadata={"window_minutes": window_minutes, "sample_count": 0},
+            channel_metadata=get_channel_metadata(),
+        )
 
-    window_groups = _split_windows(samples, window_minutes)
-    summaries = [summarize_window(group) for group in window_groups if group]
+    sorted_samples = sorted(samples, key=lambda s: s["timestamp"])
+    window_groups = _split_windows(sorted_samples, window_minutes)
+    windows = [
+        summarize_window(group, sorted_samples, baseline_hours)
+        for group in window_groups
+        if group
+    ]
+
+    hourly_groups = _split_fixed_hours(sorted_samples, 1.0)
+    six_hour_groups = _split_fixed_hours(sorted_samples, 6.0)
 
     return OperationalSummary(
-        window_minutes=window_minutes,
-        window_count=len(summaries),
-        windows=summaries,
-        cross_window_notes=_cross_window_notes(summaries),
+        run_metadata=_run_metadata(sorted_samples, window_minutes, source_metadata),
+        channel_metadata=get_channel_metadata(),
+        run_summary=build_run_summary(sorted_samples, "full_run"),
+        summaries_1h=[build_run_summary(g, f"1h_{i}") for i, g in enumerate(hourly_groups) if g],
+        summaries_6h=[build_run_summary(g, f"6h_{i}") for i, g in enumerate(six_hour_groups) if g],
+        windows=windows,
     )

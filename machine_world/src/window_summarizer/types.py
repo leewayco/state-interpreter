@@ -1,29 +1,9 @@
-"""Types for operational window summaries."""
+"""Types for investigation-oriented operational summaries."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
-
-Trend = Literal["rising", "falling", "stable", "oscillating"]
-
-
-@dataclass
-class ChannelSummary:
-    """Aggregated statistics for one sensor channel in a window."""
-
-    mean: float
-    min: float
-    max: float
-    std: float
-    first: float
-    last: float
-    delta: float
-    trend: Trend
-    unit_hint: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -32,13 +12,13 @@ class ModeTransition:
     to_mode: str
     at: str
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, str]:
+        return {"from_mode": self.from_mode, "to_mode": self.to_mode, "at": self.at}
 
 
 @dataclass
 class WindowSummary:
-    """Operational summary for one time window — suitable for LLM input."""
+    """One window with facts and derived features separated."""
 
     window_start: str
     window_end: str
@@ -47,9 +27,8 @@ class WindowSummary:
     dominant_mode: str
     recycle_active_fraction: float
     mode_transitions: list[ModeTransition] = field(default_factory=list)
-    channels: dict[str, ChannelSummary] = field(default_factory=dict)
-    notable_events: list[str] = field(default_factory=list)
-    coordination_notes: list[str] = field(default_factory=list)
+    facts: dict[str, Any] = field(default_factory=dict)
+    derived_features: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,25 +41,28 @@ class WindowSummary:
                 "recycle_active_fraction": round(self.recycle_active_fraction, 3),
                 "mode_transitions": [t.to_dict() for t in self.mode_transitions],
             },
-            "channels": {k: v.to_dict() for k, v in self.channels.items()},
-            "notable_events": self.notable_events,
-            "coordination_notes": self.coordination_notes,
+            "facts": self.facts,
+            "derived_features": self.derived_features,
         }
 
 
 @dataclass
 class OperationalSummary:
-    """Full summarization result over all windows."""
+    """Full summarization output for LLM interpretation."""
 
-    window_minutes: float
-    window_count: int
+    run_metadata: dict[str, Any] = field(default_factory=dict)
+    channel_metadata: dict[str, Any] = field(default_factory=dict)
+    run_summary: dict[str, Any] = field(default_factory=dict)
+    summaries_1h: list[dict[str, Any]] = field(default_factory=list)
+    summaries_6h: list[dict[str, Any]] = field(default_factory=list)
     windows: list[WindowSummary] = field(default_factory=list)
-    cross_window_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "window_minutes": self.window_minutes,
-            "window_count": self.window_count,
+            "run_metadata": self.run_metadata,
+            "channel_metadata": self.channel_metadata,
+            "run_summary": self.run_summary,
+            "summaries_1h": self.summaries_1h,
+            "summaries_6h": self.summaries_6h,
             "windows": [w.to_dict() for w in self.windows],
-            "cross_window_notes": self.cross_window_notes,
         }

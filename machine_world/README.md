@@ -202,14 +202,37 @@ PYTHONPATH=src python3 -m machine_world.cli.simulate --scenario nominal --hours 
 | `--input` / `-i` | stdin | JSON do `simulate` (lista ou `{"samples": [...]}`) |
 | `--output` / `-o` | stdout | Arquivo JSON com resumos |
 | `--window-minutes` | `15` | Tamanho da janela em **minutos simulados** |
+| `--baseline-hours` | `6 24` | Horizontes de baseline em horas simuladas |
+
+### Estrutura do output (investigation-oriented)
+
+O summarizer separa **fatos** de **features derivadas** — sem diagnósticos nem ground truth:
+
+```yaml
+run_metadata:          # duração, seed, timestamps
+channel_metadata:      # papel, unidade, inércia, canais relacionados (1× por arquivo)
+run_summary:           # evidências do run completo
+summaries_1h:          # resumos agregados por hora simulada
+summaries_6h:          # resumos agregados por 6 h simuladas
+windows:
+  - operational_context:
+    facts:
+      channels:        # mean, min, max, std, first, last, delta, unit
+    derived_features:
+      channels:        # trend, rate_of_change, volatility, persistence, baseline_comparison
+      events:          # igv_divergence, recycle (persistentes, não repetidos)
+      coordination_notes:  # padrões multi-canal — evidência, não diagnóstico
+```
+
+Atuadores percentuais (`RV`, `IGV_cmd`, `IGV_act`) são limitados a **0–100 %** na saída LLM.
 
 ### Conteúdo de cada janela
 
-- **operational_context** — modo dominante, fração em recycle, transições de modo
-- **channels** — média, min, max, desvio, delta, tendência (`rising` / `falling` / `stable` / `oscillating`) por sensor
-- **notable_events** — recycle ativado, divergência IGV cmd/act, etc.
-- **coordination_notes** — padrões multi-canal alinhados ao manual (carga+térmica, mancal vs óleo, esforço do controlador)
-- **cross_window_notes** — tendências entre janelas (nível do intervalo completo)
+- **facts.channels** — estatísticas numéricas defensáveis a partir da telemetria
+- **derived_features.channels** — tendência, volatilidade, persistência, monotonicidade, comparação com baseline (6 h, 24 h, same_mode)
+- **derived_features.events** — eventos persistentes (ex.: divergência IGV com duração e gap médio)
+- **derived_features.coordination_notes** — relações físicas entre canais (carga+térmica, esforço do controlador, canal isolado)
+- **run_summary / summaries_1h / summaries_6h** — tendências multi-escala do intervalo
 
 ### Uso como biblioteca
 

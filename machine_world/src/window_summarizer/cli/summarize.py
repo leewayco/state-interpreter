@@ -8,13 +8,13 @@ import json
 import sys
 from pathlib import Path
 
-from window_summarizer.loader import load_samples
+from window_summarizer.loader import extract_source_metadata, load_samples
 from window_summarizer.summarizer import summarize_samples
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Summarize HR-7 telemetry into operational windows (RFC-002 Layer 6)"
+        description="Summarize HR-7 telemetry into investigation-oriented windows (RFC-002 Layer 6)"
     )
     parser.add_argument(
         "--input",
@@ -36,6 +36,13 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Window size in simulated minutes (default: 15)",
     )
+    parser.add_argument(
+        "--baseline-hours",
+        type=float,
+        nargs="+",
+        default=[6.0, 24.0],
+        help="Baseline lookback horizons in simulated hours (default: 6 24)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -44,13 +51,19 @@ def main(argv: list[str] | None = None) -> int:
     else:
         samples = load_samples(sys.stdin.read())
 
-    result = summarize_samples(samples, window_minutes=args.window_minutes)
+    source_metadata = extract_source_metadata(samples)
+    result = summarize_samples(
+        samples,
+        window_minutes=args.window_minutes,
+        baseline_hours=tuple(args.baseline_hours),
+        source_metadata=source_metadata,
+    )
     payload = json.dumps(result.to_dict(), indent=2)
 
     if args.output:
         args.output.write_text(payload, encoding="utf-8")
         print(
-            f"Wrote {result.window_count} window summaries to {args.output}",
+            f"Wrote {len(result.windows)} window summaries to {args.output}",
             file=sys.stderr,
         )
     else:
